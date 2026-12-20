@@ -11,6 +11,7 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import psutil
 
@@ -22,10 +23,16 @@ def register_system_tools(registry: ToolRegistry, settings: Settings) -> None:
     """Register PC inspection, file management, command execution, and screen capture tools."""
 
     def _resolve_path(raw_path: str) -> Path:
+        root = settings.jarvis_workspace_root.resolve()
         p = Path(raw_path).expanduser()
         if not p.is_absolute():
-            p = settings.jarvis_workspace_root / p
-        return p.resolve()
+            p = root / p
+        target = p.resolve()
+        if not settings.jarvis_allow_outside_workspace and not target.is_relative_to(root):
+            raise PermissionError(
+                f"Access denied outside workspace root '{root}': {target}"
+            )
+        return target
 
     def get_system_status() -> dict[str, Any]:
         vm = psutil.virtual_memory()
@@ -110,9 +117,17 @@ def register_system_tools(registry: ToolRegistry, settings: Settings) -> None:
 
     def open_application_or_url(target: str) -> dict[str, Any]:
         clean = target.strip()
-        if clean.startswith(("http://", "https://")):
+        if not clean or any(ord(c) < 32 for c in clean):
+            return {"ok": False, "error": "Invalid target."}
+        if "://" in clean or clean.lower().startswith(("javascript:", "data:", "vbscript:", "file:")):
+            parsed = urlparse(clean)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                return {"ok": False, "error": "Only http:// or https:// URLs are allowed."}
             webbrowser.open(clean)
             return {"ok": True, "opened": clean, "kind": "url"}
+        if "/" in clean or "\\" in clean or clean.startswith(".") or clean.startswith("~"):
+            resolved = _resolve_path(clean)
+            clean = str(resolved)
         if os.name == "nt":
             os.startfile(clean)  # type: ignore[attr-defined]
         elif platform.system() == "Darwin":
@@ -160,78 +175,78 @@ def register_system_tools(registry: ToolRegistry, settings: Settings) -> None:
         )
     )
 
-    registry.register(
-        ToolSpec(
-            name="list_directory",
-            description="List files and subdirectories in a local folder.",
-            category="system",
-            risk_level="safe",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Directory path (defaults to workspace root)."},
-                },
-            },
-            handler=list_directory,
-        )
-    )
-
-    registry.register(
-        ToolSpec(
-            name="read_text_file",
-            description="Read the contents of a local text file.",
-            category="system",
-            risk_level="safe",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Path to the file to read."},
-                    "max_chars": {"type": "integer", "description": "Maximum characters to return (default 12000)."},
-                },
-                "required": ["path"],
-            },
-            handler=read_text_file,
-        )
-    )
-
-    registry.register(
-        ToolSpec(
-            name="write_text_file",
-            description="Create, overwrite, or append to a local text file.",
-            category="system",
-            risk_level="mutating",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Destination file path."},
-                    "content": {"type": "string", "description": "Text content to write."},
-                    "append": {"type": "boolean", "description": "Append instead of overwriting."},
-                },
-                "required": ["path", "content"],
-            },
-            handler=write_text_file,
-        )
-    )
-
-    registry.register(
-        ToolSpec(
-            name="run_shell_command",
-            description="Execute a shell command on the user's machine (PowerShell on Windows).",
-            category="system",
-            risk_level="privileged",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Command string to execute."},
-                    "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (max 60)."},
-                },
-                "required": ["command"],
-            },
-            handler=run_shell_command,
-        )
-    )
-
     if not os.environ.get("VERCEL"):
+        registry.register(
+            ToolSpec(
+                name="list_directory",
+                description="List files and subdirectories in a local folder.",
+                category="system",
+                risk_level="safe",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Directory path (defaults to workspace root)."},
+                    },
+                },
+                handler=list_directory,
+            )
+        )
+
+        registry.register(
+            ToolSpec(
+                name="read_text_file",
+                description="Read the contents of a local text file.",
+                category="system",
+                risk_level="safe",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to read."},
+                        "max_chars": {"type": "integer", "description": "Maximum characters to return (default 12000)."},
+                    },
+                    "required": ["path"],
+                },
+                handler=read_text_file,
+            )
+        )
+
+        registry.register(
+            ToolSpec(
+                name="write_text_file",
+                description="Create, overwrite, or append to a local text file.",
+                category="system",
+                risk_level="mutating",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Destination file path."},
+                        "content": {"type": "string", "description": "Text content to write."},
+                        "append": {"type": "boolean", "description": "Append instead of overwriting."},
+                    },
+                    "required": ["path", "content"],
+                },
+                handler=write_text_file,
+            )
+        )
+
+        registry.register(
+            ToolSpec(
+                name="run_shell_command",
+                description="Execute a shell command on the user's machine (PowerShell on Windows).",
+                category="system",
+                risk_level="privileged",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "Command string to execute."},
+                        "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (max 60)."},
+                    },
+                    "required": ["command"],
+                },
+                handler=run_shell_command,
+            )
+        )
+
         registry.register(
             ToolSpec(
                 name="open_application_or_url",
@@ -249,13 +264,13 @@ def register_system_tools(registry: ToolRegistry, settings: Settings) -> None:
             )
         )
 
-    registry.register(
-        ToolSpec(
-            name="capture_screen",
-            description="Take a screenshot of the user's current primary screen so you can see and analyze what is displayed.",
-            category="vision",
-            risk_level="safe",
-            parameters={"type": "object", "properties": {}},
-            handler=capture_screen,
+        registry.register(
+            ToolSpec(
+                name="capture_screen",
+                description="Take a screenshot of the user's current primary screen so you can see and analyze what is displayed.",
+                category="vision",
+                risk_level="safe",
+                parameters={"type": "object", "properties": {}},
+                handler=capture_screen,
+            )
         )
-    )

@@ -2,18 +2,63 @@
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import logging
 import os
 import re
+import socket
 import webbrowser
 from typing import Any
-from urllib.parse import quote, quote_plus, urlparse
+from urllib.parse import quote, quote_plus, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
 from jarvis.tools.registry import ToolRegistry, ToolSpec
 
+logger = logging.getLogger(__name__)
 _YT_VIDEO_ID_RE = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})"')
+_MAX_FETCH_BYTES = 2 * 1024 * 1024
+_MAX_FETCH_REDIRECTS = 5
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+
+
+def _validate_public_url(url: str) -> str:
+    clean = url.strip()
+    if not clean or any(ord(c) < 32 for c in clean):
+        raise ValueError("Invalid URL.")
+    parsed = urlparse(clean)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Only valid http:// or https:// URLs are supported.")
+
+    hostname = parsed.hostname.strip().lower().rstrip(".")
+    if hostname == "localhost" or hostname.endswith((".localhost", ".local")):
+        raise ValueError("Requests to local hostnames are blocked.")
+
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if not literal_ip.is_global:
+            raise ValueError(f"Requests to non-public IP address '{literal_ip}' are blocked.")
+        return clean
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve hostname '{hostname}': {exc}") from exc
+    if not infos:
+        raise ValueError(f"Hostname '{hostname}' did not resolve to any IP address.")
+    for info in infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        ip = ipaddress.ip_address(raw_ip)
+        if not ip.is_global:
+            raise ValueError(f"Requests to non-public IP address '{ip}' are blocked.")
+    return clean
 
 
 def _extract_youtube_watch_url(html: str) -> str | None:
@@ -47,13 +92,16 @@ def _youtube_client_action(target_url: str, label: str = "Open YouTube") -> dict
 
 def _resolve_mobile_app_action(app_or_url: str, query: str = "") -> dict[str, str] | None:
     raw = app_or_url.strip()
-    if not raw:
+    if not raw or any(ord(c) < 32 for c in raw):
         return None
     q = query.strip()
     key = raw.lower()
 
     if key.startswith(("http://", "https://")):
-        return {"type": "open_url", "label": f"Open {urlparse(raw).netloc}", "url": raw, "android_url": raw, "fallback_url": raw}
+        parsed = urlparse(raw)
+        if not parsed.netloc:
+            return None
+        return {"type": "open_url", "label": f"Open {parsed.netloc}", "url": raw, "android_url": raw, "fallback_url": raw}
     if key.startswith(("tel:", "mailto:", "sms:", "geo:", "whatsapp:", "spotify:")):
         return {"type": "open_url", "label": f"Open {raw.split(':', 1)[0]}", "url": raw, "android_url": raw, "fallback_url": raw}
 
@@ -184,7 +232,8 @@ def register_web_tools(registry: ToolRegistry) -> None:
                 )
                 if resp.status_code == 200:
                     video_url = _extract_youtube_watch_url(resp.text)
-        except Exception:
+        except Exception as exc:
+            logger.debug("Direct YouTube scrape failed for '%s': %s", clean, exc)
             video_url = None
 
         # 2. Fallback to DuckDuckGo video search if direct parse didn't find a video ID
@@ -199,8 +248,8 @@ def register_web_tools(registry: ToolRegistry) -> None:
                             video_url = href
                             title = str(item.get("title", clean)) or clean
                             break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("DDGS YouTube fallback failed for '%s': %s", clean, exc)
 
         target_url = video_url or search_url
         if open_browser and not os.environ.get("VERCEL"):
@@ -236,18 +285,60 @@ def register_web_tools(registry: ToolRegistry) -> None:
         }
 
     async def fetch_webpage(url: str, max_chars: int = 10000) -> dict[str, Any]:
-        parsed = urlparse(url.strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return {"ok": False, "error": "Only valid http:// or https:// URLs are supported."}
+        try:
+            current_url = await asyncio.to_thread(_validate_public_url, url)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
 
-        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
-            resp = await client.get(
-                url,
-                headers={"User-Agent": "JARVIS-Agent/0.1 (+https://localhost)"},
-            )
-            resp.raise_for_status()
+        body_chunks: list[bytes] = []
+        total_bytes = 0
+        final_url = current_url
+        encoding = "utf-8"
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        async with httpx.AsyncClient(follow_redirects=False, timeout=15.0) as client:
+            for _ in range(_MAX_FETCH_REDIRECTS + 1):
+                async with client.stream(
+                    "GET",
+                    current_url,
+                    headers={"User-Agent": "JARVIS-Agent/0.1 (+https://localhost)"},
+                ) as resp:
+                    if resp.status_code in _REDIRECT_STATUS_CODES:
+                        location = resp.headers.get("location", "")
+                        if not location:
+                            return {"ok": False, "error": "Redirect response missing Location header."}
+                        next_url = urljoin(str(resp.url), location)
+                        try:
+                            current_url = await asyncio.to_thread(_validate_public_url, next_url)
+                        except ValueError as exc:
+                            return {"ok": False, "error": f"Blocked redirect target: {exc}"}
+                        continue
+
+                    resp.raise_for_status()
+                    content_type = resp.headers.get("content-type", "").lower()
+                    if content_type and not any(
+                        token in content_type
+                        for token in ("text/", "application/xhtml", "application/xml", "application/json")
+                    ):
+                        return {"ok": False, "error": f"Unsupported content type: {content_type}"}
+
+                    encoding = resp.encoding or "utf-8"
+                    final_url = str(resp.url)
+                    async for chunk in resp.aiter_bytes():
+                        remaining = _MAX_FETCH_BYTES - total_bytes
+                        if remaining <= 0:
+                            break
+                        if len(chunk) > remaining:
+                            body_chunks.append(chunk[:remaining])
+                            total_bytes += remaining
+                            break
+                        body_chunks.append(chunk)
+                        total_bytes += len(chunk)
+                    break
+            else:
+                return {"ok": False, "error": "Too many redirects."}
+
+        raw_html = b"".join(body_chunks).decode(encoding, errors="replace")
+        soup = BeautifulSoup(raw_html, "html.parser")
         for tag in soup(["script", "style", "noscript", "svg"]):
             tag.decompose()
         title = soup.title.get_text(strip=True) if soup.title else ""
@@ -256,9 +347,9 @@ def register_web_tools(registry: ToolRegistry) -> None:
         limit = max(500, min(30000, int(max_chars)))
         return {
             "ok": True,
-            "url": str(resp.url),
+            "url": final_url,
             "title": title,
-            "truncated": len(text) > limit,
+            "truncated": len(text) > limit or total_bytes >= _MAX_FETCH_BYTES,
             "content": text[:limit],
         }
 

@@ -7,6 +7,7 @@ import math
 import re
 import sqlite3
 import threading
+from array import array
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +29,32 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+def _encode_embedding(embedding: list[float] | None) -> bytes | None:
+    if not embedding:
+        return None
+    buf = array("f", (float(v) for v in embedding))
+    return buf.tobytes()
+
+
+def _decode_embedding(raw: Any) -> list[float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = bytes(raw)
+        if not data or len(data) % 4 != 0:
+            return None
+        buf = array("f")
+        buf.frombytes(data)
+        return list(buf)
+    if isinstance(raw, str):
+        try:
+            vec = json.loads(raw)
+            return [float(v) for v in vec] if isinstance(vec, list) else None
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+    return None
+
+
 @dataclass(slots=True)
 class MemoryItem:
     id: int
@@ -45,6 +72,32 @@ class MemoryItem:
         return asdict(self)
 
 
+def _encode_embedding(embedding: list[float] | None) -> bytes | None:
+    if not embedding:
+        return None
+    buf = array("f", (float(v) for v in embedding))
+    return buf.tobytes()
+
+
+def _decode_embedding(raw: Any) -> list[float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = bytes(raw)
+        if not data or len(data) % 4 != 0:
+            return None
+        buf = array("f")
+        buf.frombytes(data)
+        return list(buf)
+    if isinstance(raw, str):
+        try:
+            vec = json.loads(raw)
+            return [float(v) for v in vec] if isinstance(vec, list) else None
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+    return None
+
+
 @dataclass(slots=True)
 class TaskItem:
     id: int
@@ -58,6 +111,32 @@ class TaskItem:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _encode_embedding(embedding: list[float] | None) -> bytes | None:
+    if not embedding:
+        return None
+    buf = array("f", (float(v) for v in embedding))
+    return buf.tobytes()
+
+
+def _decode_embedding(raw: Any) -> list[float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = bytes(raw)
+        if not data or len(data) % 4 != 0:
+            return None
+        buf = array("f")
+        buf.frombytes(data)
+        return list(buf)
+    if isinstance(raw, str):
+        try:
+            vec = json.loads(raw)
+            return [float(v) for v in vec] if isinstance(vec, list) else None
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+    return None
 
 
 @dataclass(slots=True)
@@ -83,6 +162,7 @@ class MemoryStore:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._fts_enabled = False
+        self._embedding_cache: dict[int, list[float]] | None = None
         self._init_schema()
 
     def close(self) -> None:
@@ -198,6 +278,19 @@ class MemoryStore:
             updated_at=str(row["updated_at"]),
         )
 
+    def _get_embedding_cache(self) -> dict[int, list[float]]:
+        if self._embedding_cache is None:
+            cache: dict[int, list[float]] = {}
+            rows = self._conn.execute(
+                "SELECT id, embedding FROM memories WHERE embedding IS NOT NULL"
+            ).fetchall()
+            for r in rows:
+                vec = _decode_embedding(r["embedding"])
+                if vec:
+                    cache[int(r["id"])] = vec
+            self._embedding_cache = cache
+        return self._embedding_cache
+
     def add_memory(
         self,
         content: str,
@@ -213,7 +306,7 @@ class MemoryStore:
         importance = max(1, min(5, int(importance)))
         clean_tags = sorted({t.strip().lower() for t in (tags or []) if t.strip()})
         now = _utc_now()
-        emb_json = json.dumps(embedding) if embedding else None
+        emb_blob = _encode_embedding(embedding)
         tags_json = json.dumps(clean_tags)
 
         with self._lock:
@@ -236,13 +329,14 @@ class MemoryStore:
                         category,
                         new_importance,
                         json.dumps(merged_tags),
-                        emb_json,
+                        emb_blob,
                         now,
                         now,
                         existing["id"],
                     ),
                 )
                 self._conn.commit()
+                self._embedding_cache = None
                 row = self._conn.execute(
                     "SELECT * FROM memories WHERE id = ?",
                     (existing["id"],),
@@ -255,9 +349,10 @@ class MemoryStore:
                     (category, content, importance, tags, embedding, created_at, updated_at, last_accessed_at, access_count)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
                 """,
-                (cleaned,)[0:0] + (category, cleaned, importance, tags_json, emb_json, now, now, now),
+                (category, cleaned, importance, tags_json, emb_blob, now, now, now),
             )
             self._conn.commit()
+            self._embedding_cache = None
             row = self._conn.execute(
                 "SELECT * FROM memories WHERE id = ?",
                 (cur.lastrowid,),
@@ -283,6 +378,7 @@ class MemoryStore:
         query: str,
         limit: int = 6,
         query_embedding: list[float] | None = None,
+        update_access: bool = True,
     ) -> list[MemoryItem]:
         """Search memories using hybrid semantic similarity + lexical matching."""
         cleaned_query = query.strip()
@@ -308,32 +404,32 @@ class MemoryStore:
                         """,
                         (fts_expr, limit * 3),
                     ).fetchall()
-                    for r in fts_rows:
-                        # bm25 in SQLite is negative for better matches; normalize positively
-                        lexical = 1.0 / (1.0 + max(0.0, float(r["rank"] or 0.0)))
-                        scored[int(r["id"])] = (r, lexical * 0.65)
+                    # bm25 in SQLite FTS5 is negative for better matches (more negative = more relevant)
+                    strengths = [max(0.0, -float(r["rank"] or 0.0)) for r in fts_rows]
+                    max_strength = max(strengths, default=0.0)
+                    if max_strength > 0.0:
+                        for r, strength in zip(fts_rows, strengths):
+                            lexical = 0.2 + 0.45 * (strength / max_strength)
+                            scored[int(r["id"])] = (r, lexical)
                 except sqlite3.OperationalError:
                     pass
 
-            # 2. Scan rows for fallback substring match + vector similarity + importance
+            # 2. Scan rows for fallback substring match + cached vector similarity + importance
+            emb_cache = self._get_embedding_cache() if query_embedding else {}
             all_rows = self._conn.execute("SELECT * FROM memories").fetchall()
             for r in all_rows:
                 mid = int(r["id"])
                 base_score = scored[mid][1] if mid in scored else 0.0
 
-                haystack = f"{r['content']} {r['category']} {r['tags']}".lower()
-                if tokens:
+                if mid not in scored and tokens:
+                    haystack = f"{r['content']} {r['category']} {r['tags']}".lower()
                     hits = sum(1 for t in tokens if t in haystack)
                     token_ratio = hits / len(tokens)
-                    base_score = max(base_score, token_ratio * 0.6)
+                    base_score = token_ratio * 0.6
 
-                if query_embedding and r["embedding"]:
-                    try:
-                        vec = json.loads(r["embedding"])
-                        sim = max(0.0, _cosine_similarity(query_embedding, vec))
-                        base_score += sim * 0.85
-                    except (json.JSONDecodeError, TypeError):
-                        pass
+                if query_embedding and mid in emb_cache:
+                    sim = max(0.0, _cosine_similarity(query_embedding, emb_cache[mid]))
+                    base_score += sim * 0.85
 
                 if base_score > 0.05:
                     importance_boost = (int(r["importance"]) / 5.0) * 0.15
@@ -341,25 +437,29 @@ class MemoryStore:
 
             ranked = sorted(scored.values(), key=lambda item: item[1], reverse=True)[:limit]
             if ranked:
-                now = _utc_now()
-                ids = [int(r["id"]) for r, _ in ranked]
-                placeholders = ",".join("?" for _ in ids)
-                self._conn.execute(
-                    f"""
-                    UPDATE memories
-                    SET access_count = access_count + 1,
-                        last_accessed_at = ?
-                    WHERE id IN ({placeholders})
-                    """,
-                    [now, *ids],
-                )
-                self._conn.commit()
                 items: list[MemoryItem] = []
-                for r, s in ranked:
-                    item = self._row_to_memory(r, score=round(s, 4))
-                    item.access_count += 1
-                    item.last_accessed_at = now
-                    items.append(item)
+                if update_access:
+                    now = _utc_now()
+                    ids = [int(r["id"]) for r, _ in ranked]
+                    placeholders = ",".join("?" for _ in ids)
+                    self._conn.execute(
+                        f"""
+                        UPDATE memories
+                        SET access_count = access_count + 1,
+                            last_accessed_at = ?
+                        WHERE id IN ({placeholders})
+                        """,
+                        [now, *ids],
+                    )
+                    self._conn.commit()
+                    for r, s in ranked:
+                        item = self._row_to_memory(r, score=round(s, 4))
+                        item.access_count += 1
+                        item.last_accessed_at = now
+                        items.append(item)
+                else:
+                    for r, s in ranked:
+                        items.append(self._row_to_memory(r, score=round(s, 4)))
                 return items
             return []
 
@@ -379,7 +479,10 @@ class MemoryStore:
         with self._lock:
             cur = self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             self._conn.commit()
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                self._embedding_cache = None
+                return True
+            return False
 
     # --- Tasks / Reminders ---
 

@@ -45,13 +45,18 @@ def register_memory_tools(
         title: str = "",
         notes: str = "",
         due_at: str = "",
-        priority: str = "normal",
+        priority: str = "",
         status: str = "",
         task_id: int | None = None,
     ) -> dict[str, Any]:
         act = action.strip().lower()
         if act == "add":
-            task = memory.add_task(title=title, notes=notes, due_at=due_at, priority=priority)
+            task = memory.add_task(
+                title=title,
+                notes=notes,
+                due_at=due_at,
+                priority=priority or "normal",
+            )
             return {"ok": True, "task": task.to_dict()}
         if act == "list":
             tasks = memory.list_tasks(status=status or None)
@@ -130,7 +135,7 @@ def register_memory_tools(
             name="forget_memory",
             description="Delete an outdated or incorrect memory by its numeric ID.",
             category="memory",
-            risk_level="safe",
+            risk_level="mutating",
             parameters={
                 "type": "object",
                 "properties": {
@@ -148,6 +153,9 @@ def register_memory_tools(
             description="Create, list, update, or delete the user's tasks and reminders.",
             category="memory",
             risk_level="safe",
+            risk_level_fn=lambda args: (
+                "mutating" if str(args.get("action", "")).strip().lower() == "delete" else "safe"
+            ),
             parameters={
                 "type": "object",
                 "properties": {

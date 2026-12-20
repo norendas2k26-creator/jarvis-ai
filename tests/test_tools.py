@@ -83,8 +83,55 @@ async def test_memory_tools_roundtrip(tmp_path: Path) -> None:
         t2 = await reg.execute("manage_tasks", {"action": "update", "task_id": tid, "status": "done"})
         assert t2["ok"] is True
         assert t2["task"]["status"] == "done"
+        assert t2["task"]["priority"] == "high"
     finally:
         store.close()
+
+
+async def test_sync_tool_runs_in_worker_thread_and_vercel_hides_local_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from jarvis.tools.registry import ToolSpec
+
+    settings = _make_settings(tmp_path)
+    reg = ToolRegistry(settings)
+    caller_thread = threading.get_ident()
+    tool_threads: list[int] = []
+
+    def sync_probe() -> dict[str, int]:
+        tid = threading.get_ident()
+        tool_threads.append(tid)
+        return {"ok": True, "thread_id": tid}
+
+    reg.register(
+        ToolSpec(
+            name="sync_probe",
+            description="Probe execution thread.",
+            parameters={"type": "object", "properties": {}},
+            handler=sync_probe,
+        )
+    )
+    res = await reg.execute("sync_probe", {})
+    assert res["ok"] is True
+    assert tool_threads == [res["thread_id"]]
+    assert res["thread_id"] != caller_thread
+
+    monkeypatch.setenv("VERCEL", "1")
+    vercel_reg = ToolRegistry(settings)
+    register_system_tools(vercel_reg, settings)
+    registered = {spec.name for spec in vercel_reg.list_specs()}
+    assert "get_system_status" in registered
+    for hidden in {
+        "list_directory",
+        "read_text_file",
+        "write_text_file",
+        "run_shell_command",
+        "open_application_or_url",
+        "capture_screen",
+    }:
+        assert hidden not in registered
 
 
 async def test_fetch_webpage_validation(tmp_path: Path) -> None:
@@ -94,6 +141,58 @@ async def test_fetch_webpage_validation(tmp_path: Path) -> None:
 
     bad = await reg.execute("fetch_webpage", {"url": "file:///etc/passwd"})
     assert bad["ok"] is False
+
+    for ssrf_url in (
+        "http://127.0.0.1:8000/api/health",
+        "http://localhost:8000/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/",
+        "http://[::1]:8000/",
+    ):
+        blocked = await reg.execute("fetch_webpage", {"url": ssrf_url})
+        assert blocked["ok"] is False, f"Expected SSRF block for {ssrf_url}"
+
+
+async def test_workspace_path_traversal_and_destructive_tool_policy(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    secret = tmp_path / "outside_secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+
+    settings = Settings(
+        GEMINI_API_KEY="test-key",
+        JARVIS_SAFETY_MODE="ask",
+        JARVIS_DATA_DIR=tmp_path / "data",
+        JARVIS_WORKSPACE_ROOT=workspace,
+    )
+    store = MemoryStore(settings.db_path)
+    reg = ToolRegistry(settings)
+    register_system_tools(reg, settings)
+    register_memory_tools(reg, store)
+    try:
+        assert (await reg.execute("read_text_file", {"path": "../outside_secret.txt"}))["ok"] is False
+        assert (await reg.execute("read_text_file", {"path": str(secret)}))["ok"] is False
+        assert (await reg.execute("list_directory", {"path": ".."}))["ok"] is False
+        assert (await reg.execute("write_text_file", {"path": "../evil.txt", "content": "x"}))["ok"] is False
+        assert not (tmp_path / "evil.txt").exists()
+
+        assert reg.requires_confirmation("forget_memory", {"memory_id": 1}) is True
+        assert reg.requires_confirmation("manage_tasks", {"action": "delete", "task_id": 1}) is True
+        assert reg.requires_confirmation("manage_tasks", {"action": "add", "title": "Buy milk"}) is False
+
+        safe_settings = Settings(
+            GEMINI_API_KEY="test-key",
+            JARVIS_SAFETY_MODE="safe_only",
+            JARVIS_DATA_DIR=tmp_path / "data",
+            JARVIS_WORKSPACE_ROOT=workspace,
+        )
+        safe_reg = ToolRegistry(safe_settings)
+        register_memory_tools(safe_reg, store)
+        assert safe_reg.is_blocked("forget_memory", {"memory_id": 1}) is True
+        assert safe_reg.is_blocked("manage_tasks", {"action": "delete", "task_id": 1}) is True
+        assert safe_reg.is_blocked("manage_tasks", {"action": "list"}) is False
+    finally:
+        store.close()
 
 
 async def test_youtube_extract_and_windows_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

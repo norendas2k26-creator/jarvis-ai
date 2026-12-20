@@ -207,3 +207,48 @@ def test_pwa_assets_and_client_actions_in_chat(tmp_path: Path) -> None:
             assert "com.google.android.youtube" in action["android_url"]
     finally:
         app.state.memory.close()
+
+
+def test_api_token_auth_and_ws_origin_check(tmp_path: Path) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    settings = Settings(
+        GEMINI_API_KEY="fake-key",
+        JARVIS_API_TOKEN="super-secret-token",
+        JARVIS_SAFETY_MODE="ask",
+        JARVIS_DATA_DIR=tmp_path / "data",
+        JARVIS_WORKSPACE_ROOT=tmp_path,
+    )
+    app = create_app(settings=settings, gemini_client=_FakeClient())
+    try:
+        with TestClient(app) as client:
+            health = client.get("/api/health").json()
+            assert health == {"ok": True, "auth_required": True}
+
+            assert client.get("/api/memories").status_code == 401
+            assert client.get("/api/memories", headers={"Authorization": "Bearer wrong"}).status_code == 401
+            assert (
+                client.get(
+                    "/api/memories",
+                    headers={"Authorization": "Bearer super-secret-token"},
+                ).status_code
+                == 200
+            )
+
+            # Disallowed Origin is rejected on WebSocket
+            try:
+                with client.websocket_connect(
+                    "/ws/agent?token=super-secret-token",
+                    headers={"Origin": "https://evil.example"},
+                ) as ws:
+                    ws.receive_json()
+                raise AssertionError("Expected cross-origin WebSocket to be closed")
+            except WebSocketDisconnect as exc:
+                assert exc.code == 1008
+
+            # Valid token & no Origin connects cleanly
+            with client.websocket_connect("/ws/agent?token=super-secret-token") as ws:
+                first = ws.receive_json()
+                assert first["type"] == "status"
+    finally:
+        app.state.memory.close()

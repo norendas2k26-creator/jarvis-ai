@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import uuid
 from datetime import datetime
@@ -28,6 +29,7 @@ from jarvis.tools import (
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 ConfirmationCallback = Callable[[str, str, dict[str, Any]], Awaitable[bool]]
 
+logger = logging.getLogger(__name__)
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _FALLBACK_STATUS_CODES = {404, 429, 500, 502, 503, 504}
 
@@ -65,10 +67,12 @@ class JarvisAgent:
         settings: Settings,
         memory: MemoryStore,
         client: Any | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings
         self.memory = memory
         self._client = client
+        self._http_client = http_client
         self._live_client: Any | None = None
         self.registry = ToolRegistry(settings)
         register_memory_tools(self.registry, self.memory, embed_fn=self.embed_text)
@@ -76,6 +80,11 @@ class JarvisAgent:
         register_web_tools(self.registry)
         if os.name == "nt":
             register_windows_tools(self.registry)
+
+    async def aclose(self) -> None:
+        if self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
 
     @property
     def client(self) -> Any:
@@ -125,7 +134,8 @@ class JarvisAgent:
                 values = getattr(embeddings[0], "values", None)
                 if values:
                     return [float(v) for v in values]
-        except Exception:
+        except Exception as exc:
+            logger.warning("Embedding request failed: %s", exc)
             return None
         return None
 
@@ -153,6 +163,7 @@ class JarvisAgent:
                 user_query or "user preferences profile",
                 limit=6,
                 query_embedding=q_emb,
+                update_access=False,
             )
         tasks = self.memory.list_tasks(status="pending", limit=8)
         in_progress = self.memory.list_tasks(status="in_progress", limit=5)
@@ -174,6 +185,23 @@ class JarvisAgent:
 
         now_str = datetime.now().strftime("%A, %Y-%m-%d %H:%M:%S")
         env_mode = "Cloud / Vercel serverless" if os.environ.get("VERCEL") else "Local workstation"
+        tool_names = {spec.name for spec in self.registry.list_specs()}
+        guidance = [
+            "- Be crisp, intelligent, calm, and subtly witty when appropriate—never verbose fluff.",
+            "- When replying to voice or general queries, give direct, clear answers first, then details if helpful.",
+            "- Use your tools proactively whenever real-time info, PC telemetry, web search, or memory updates are needed. Never fabricate tool results.",
+        ]
+        if "capture_screen" in tool_names:
+            guidance.append("- You can inspect the user's screen with `capture_screen` when asked what is displayed.")
+        if "remember_fact" in tool_names:
+            guidance.append("- When the user reveals durable facts, preferences, projects, or contacts, save them with `remember_fact`.")
+        if "manage_tasks" in tool_names:
+            guidance.append("- When the user asks to track, add, complete, or check to-dos, use `manage_tasks`.")
+        if "open_mobile_app" in tool_names or "play_youtube" in tool_names:
+            guidance.append(
+                "- When the user asks to open a phone app, website, Spotify, YouTube, WhatsApp, or Maps on their device, use `open_mobile_app` (or `play_youtube` for playing videos/music)."
+            )
+        guidance_block = "\n".join(guidance)
         return (
             "You are JARVIS, a capable, poised, and loyal personal AI assistant.\n"
             f"Current local date & time: {now_str}\n"
@@ -181,13 +209,7 @@ class JarvisAgent:
             f"Workspace root: {self.settings.jarvis_workspace_root}\n"
             f"Safety mode: {self.settings.jarvis_safety_mode}\n\n"
             "Personality & Response Style:\n"
-            "- Be crisp, intelligent, calm, and subtly witty when appropriate—never verbose fluff.\n"
-            "- When replying to voice or general queries, give direct, clear answers first, then details if helpful.\n"
-            "- Use your tools proactively whenever real-time info, PC telemetry, files, screen inspection, "
-            "web search, or memory updates are needed. Never fabricate tool results.\n"
-            "- When the user reveals durable facts, preferences, projects, or contacts, save them with `remember_fact`.\n"
-            "- When the user asks to track, add, complete, or check to-dos, use `manage_tasks`.\n"
-            "- When the user asks to open a phone app, website, Spotify, YouTube, WhatsApp, or Maps on their device, use `open_mobile_app` (or `play_youtube` for playing videos/music).\n\n"
+            f"{guidance_block}\n\n"
             f"Recalled Long-Term Memories:\n{mem_block}\n\n"
             f"Active Tasks:\n{task_block}\n"
         )
@@ -221,11 +243,16 @@ class JarvisAgent:
         return list(dict.fromkeys([self.settings.jarvis_model, *extras]))
 
     def _transcribe_model_candidates(self) -> list[str]:
+        extras = [
+            m.strip()
+            for m in self.settings.jarvis_transcribe_fallback_models.split(",")
+            if m.strip()
+        ]
         return list(
             dict.fromkeys(
                 [
                     self.settings.jarvis_transcribe_model,
-                    "gemini-3.6-flash",
+                    *extras,
                     self.settings.jarvis_model,
                 ]
             )
@@ -322,6 +349,12 @@ class JarvisAgent:
             except GeminiAPIError as exc:
                 last_exc = exc
                 if exc.status_code in _FALLBACK_STATUS_CODES and idx < len(candidates) - 1:
+                    logger.warning(
+                        "Gemini model '%s' failed (%s); falling back to '%s'.",
+                        candidate_model,
+                        exc.status_code,
+                        candidates[idx + 1],
+                    )
                     continue
                 raise
         assert last_exc is not None
@@ -345,12 +378,12 @@ class JarvisAgent:
         await _emit({"type": "status", "state": "tool_call", "detail": f"Running {tool_name}..."})
         await _emit({"type": "tool_start", "call_id": call_id, "name": tool_name, "args": tool_args})
 
-        if self.registry.is_blocked(tool_name):
+        if self.registry.is_blocked(tool_name, tool_args):
             result: dict[str, Any] = {
                 "ok": False,
                 "error": f"Blocked by safety mode '{self.settings.jarvis_safety_mode}'.",
             }
-        elif self.registry.requires_confirmation(tool_name):
+        elif self.registry.requires_confirmation(tool_name, tool_args):
             await _emit(
                 {
                     "type": "status",
@@ -434,7 +467,8 @@ class JarvisAgent:
         final_text = ""
         user_persisted = False
 
-        async with httpx.AsyncClient(timeout=60.0) as http:
+        async def _post_chat_loop(http: httpx.AsyncClient) -> None:
+            nonlocal final_text, user_persisted
             for _round in range(self.settings.jarvis_max_tool_rounds):
                 resp = await http.post(
                     f"{base_url}/chat/completions",
@@ -510,6 +544,12 @@ class JarvisAgent:
                     "Here is what I completed so far."
                 )
 
+        if self._http_client is not None:
+            await _post_chat_loop(self._http_client)
+        else:
+            async with httpx.AsyncClient(timeout=60.0) as http:
+                await _post_chat_loop(http)
+
         return final_text, executed_tools, client_actions, user_persisted
 
     async def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
@@ -577,7 +617,7 @@ class JarvisAgent:
             user_parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
         contents.append(types.Content(role="user", parts=user_parts))
 
-        system_instruction = self.build_system_instruction(cleaned_text)
+        system_instruction = await asyncio.to_thread(self.build_system_instruction, cleaned_text)
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             tools=self._build_gemini_tools(),
@@ -592,7 +632,7 @@ class JarvisAgent:
         candidates_order = self._chat_model_candidates()
         model_used = candidates_order[0]
 
-        if self.settings.jarvis_llm_provider == "alt" and self._has_alt_llm() and not images:
+        if self.settings.jarvis_llm_provider == "alt" and self._has_alt_llm():
             final_text, executed_tools, client_actions, user_persisted = await self._run_openai_compat_turn(
                 cleaned_text=cleaned_text,
                 session_id=session_id,

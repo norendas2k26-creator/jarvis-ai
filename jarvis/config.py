@@ -29,6 +29,10 @@ class Settings(BaseSettings):
         default="gemini-3.5-flash-lite",
         alias="JARVIS_TRANSCRIBE_MODEL",
     )
+    jarvis_transcribe_fallback_models: str = Field(
+        default="gemini-3.6-flash",
+        alias="JARVIS_TRANSCRIBE_FALLBACK_MODELS",
+    )
     jarvis_alt_llm_base_url: str = Field(default="", alias="JARVIS_ALT_LLM_BASE_URL")
     jarvis_alt_llm_api_key: str = Field(default="", alias="JARVIS_ALT_LLM_API_KEY")
     jarvis_alt_llm_model: str = Field(
@@ -63,6 +67,12 @@ class Settings(BaseSettings):
         default_factory=lambda: Path.cwd(),
         alias="JARVIS_WORKSPACE_ROOT",
     )
+    jarvis_allow_outside_workspace: bool = Field(
+        default=False,
+        alias="JARVIS_ALLOW_OUTSIDE_WORKSPACE",
+    )
+    jarvis_api_token: str = Field(default="", alias="JARVIS_API_TOKEN")
+    jarvis_cors_origins: str = Field(default="", alias="JARVIS_CORS_ORIGINS")
     jarvis_max_tool_rounds: int = Field(default=8, alias="JARVIS_MAX_TOOL_ROUNDS")
 
     @property

@@ -26,11 +26,17 @@ const state = {
   lastWakeAt: 0,
   activeUtterance: null,
   pendingRequestId: null,
+  pendingConfirmSource: null,
+  pendingClientActions: [],
   pendingImage: null,
   liveAudioCtx: null,
   liveStream: null,
   liveNextTime: 0,
   deferredInstallPrompt: null,
+  apiToken: localStorage.getItem("jarvis_api_token") || "",
+  authPrompted: false,
+  memSearchTimer: null,
+  memSearchAbort: null,
 };
 
 const els = {
@@ -278,6 +284,31 @@ function speakText(text) {
   window.speechSynthesis.speak(utter);
 }
 
+function buildWsUrl(path) {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const suffix = state.apiToken ? `?token=${encodeURIComponent(state.apiToken)}` : "";
+  return `${proto}//${location.host}${path}${suffix}`;
+}
+
+async function apiFetch(url, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (state.apiToken && !headers.Authorization) {
+    headers.Authorization = `Bearer ${state.apiToken}`;
+  }
+  let res = await fetch(url, { ...options, headers });
+  if (res.status === 401 && !state.authPrompted) {
+    state.authPrompted = true;
+    const entered = window.prompt("Enter JARVIS API token:");
+    if (entered && entered.trim()) {
+      state.apiToken = entered.trim();
+      localStorage.setItem("jarvis_api_token", state.apiToken);
+      headers.Authorization = `Bearer ${state.apiToken}`;
+      res = await fetch(url, { ...options, headers });
+    }
+  }
+  return res;
+}
+
 async function sendUserMessage(text) {
   const clean = text.trim();
   if (!clean && !state.pendingImage) return;
@@ -312,10 +343,10 @@ async function sendUserMessage(text) {
     };
     let res;
     try {
-      res = await fetch("/api/chat", reqInit);
+      res = await apiFetch("/api/chat", reqInit);
     } catch {
       await new Promise((r) => setTimeout(r, 450));
-      res = await fetch("/api/chat", reqInit);
+      res = await apiFetch("/api/chat", reqInit);
     }
     if (res.type === "opaqueredirect" || res.status === 401 || res.status === 403) {
       state.isProcessing = false;
@@ -342,6 +373,12 @@ async function sendUserMessage(text) {
     for (const tc of data.tool_calls || []) {
       appendToolEvent(`-> ${tc.name}`, tc.args || {});
       appendToolEvent(`<- ${tc.name}`, tc.result || {});
+    }
+    for (const ev of data.events || []) {
+      if (ev.type === "screen_capture" && ev.data_base64) {
+        els.screenPreview.src = `data:${ev.mime_type || "image/jpeg"};base64,${ev.data_base64}`;
+        els.visionPanel.classList.remove("hidden");
+      }
     }
     const toolsUsed = (data.tool_calls || []).map((t) => t.name);
     const meta = toolsUsed.length ? `tools: ${toolsUsed.join(", ")}` : "";
@@ -389,8 +426,7 @@ function connectAgentWs() {
     setAgentState("idle", "JARVIS online (HTTPS)");
     return;
   }
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws/agent`);
+  const ws = new WebSocket(buildWsUrl("/ws/agent"));
   state.ws = ws;
   let opened = false;
 
@@ -401,6 +437,13 @@ function connectAgentWs() {
   };
 
   ws.onclose = () => {
+    state.isProcessing = false;
+    state.pendingClientActions = [];
+    if (state.pendingConfirmSource === "ws") {
+      state.pendingRequestId = null;
+      state.pendingConfirmSource = null;
+      els.approvalBanner.classList.add("hidden");
+    }
     if (!opened) {
       state.httpFallback = true;
       els.connDot.classList.add("online");
@@ -436,6 +479,7 @@ function connectAgentWs() {
         break;
       case "confirmation_request":
         state.pendingRequestId = data.request_id;
+        state.pendingConfirmSource = "ws";
         els.approvalTitle.textContent = `Approve ${data.tool}?`;
         els.approvalArgs.textContent = JSON.stringify(data.args || {}, null, 2);
         els.approvalBanner.classList.remove("hidden");
@@ -443,7 +487,11 @@ function connectAgentWs() {
         break;
       case "client_action":
         if (data.action) {
-          appendActionButtons([data.action]);
+          if (state.isProcessing) {
+            state.pendingClientActions.push(data.action);
+          } else {
+            appendActionButtons([data.action]);
+          }
           launchClientAction(data.action, true);
         }
         break;
@@ -452,7 +500,11 @@ function connectAgentWs() {
         const meta = (data.tools_used && data.tools_used.length)
           ? `tools: ${data.tools_used.join(", ")}`
           : "";
-        appendChatMessage("assistant", data.text || "", meta);
+        const msgEl = appendChatMessage("assistant", data.text || "", meta);
+        if (state.pendingClientActions.length) {
+          appendActionButtons(state.pendingClientActions, msgEl);
+          state.pendingClientActions = [];
+        }
         speakText(data.text || "");
         refreshMemories();
         refreshTasks();
@@ -460,6 +512,7 @@ function connectAgentWs() {
       }
       case "error":
         state.isProcessing = false;
+        state.pendingClientActions = [];
         appendChatMessage("system", `Error: ${data.message}`);
         if (state.wakeActive) scheduleWakeRestart(500);
         break;
@@ -468,8 +521,14 @@ function connectAgentWs() {
 }
 
 function respondConfirmation(approved) {
-  if (!state.pendingRequestId || !state.ws) return;
-  state.ws.send(
+  const socket = state.pendingConfirmSource === "live" ? state.liveWs : state.ws;
+  if (!state.pendingRequestId || !socket || socket.readyState !== WebSocket.OPEN) {
+    state.pendingRequestId = null;
+    state.pendingConfirmSource = null;
+    els.approvalBanner.classList.add("hidden");
+    return;
+  }
+  socket.send(
     JSON.stringify({
       type: "confirmation_response",
       request_id: state.pendingRequestId,
@@ -477,6 +536,7 @@ function respondConfirmation(approved) {
     })
   );
   state.pendingRequestId = null;
+  state.pendingConfirmSource = null;
   els.approvalBanner.classList.add("hidden");
 }
 
@@ -493,7 +553,7 @@ async function readJsonResponse(res) {
 // --- REST Polling & Data Panels ---
 async function refreshHealthAndSystem() {
   try {
-    const [hRes, sRes] = await Promise.all([fetch("/api/health"), fetch("/api/system")]);
+    const [hRes, sRes] = await Promise.all([apiFetch("/api/health"), apiFetch("/api/system")]);
     if (hRes.ok) {
       const h = await hRes.json();
       state.wakeWord = (h.wake_word || "jarvis").toLowerCase();
@@ -530,7 +590,7 @@ async function refreshHealthAndSystem() {
 }
 
 async function refreshHistory() {
-  const res = await fetch("/api/history?limit=40");
+  const res = await apiFetch("/api/history?limit=40");
   if (!res.ok) return;
   const data = await res.json();
   els.chatStream.innerHTML = "";
@@ -547,8 +607,23 @@ async function refreshHistory() {
 }
 
 async function refreshMemories() {
+  if (state.memSearchAbort) {
+    state.memSearchAbort.abort();
+  }
+  const controller = new AbortController();
+  state.memSearchAbort = controller;
   const q = encodeURIComponent(els.memSearch.value.trim());
-  const res = await fetch(`/api/memories?query=${q}`);
+  let res;
+  try {
+    res = await apiFetch(`/api/memories?query=${q}`, { signal: controller.signal });
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    throw err;
+  } finally {
+    if (state.memSearchAbort === controller) {
+      state.memSearchAbort = null;
+    }
+  }
   if (!res.ok) return;
   const data = await res.json();
   const items = data.memories || [];
@@ -570,7 +645,7 @@ async function refreshMemories() {
     del.className = "btn-link";
     del.textContent = "x";
     del.onclick = async () => {
-      await fetch(`/api/memories/${m.id}`, { method: "DELETE" });
+      await apiFetch(`/api/memories/${m.id}`, { method: "DELETE" });
       refreshMemories();
     };
     row.append(body, del);
@@ -579,7 +654,7 @@ async function refreshMemories() {
 }
 
 async function refreshTasks() {
-  const res = await fetch("/api/tasks");
+  const res = await apiFetch("/api/tasks");
   if (!res.ok) return;
   const data = await res.json();
   const tasks = data.tasks || [];
@@ -599,7 +674,7 @@ async function refreshTasks() {
     cb.type = "checkbox";
     cb.checked = t.status === "done";
     cb.onchange = async () => {
-      await fetch(`/api/tasks/${t.id}`, {
+      await apiFetch(`/api/tasks/${t.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: cb.checked ? "done" : "pending" }),
@@ -611,7 +686,7 @@ async function refreshTasks() {
     del.className = "btn-link";
     del.textContent = "x";
     del.onclick = async () => {
-      await fetch(`/api/tasks/${t.id}`, { method: "DELETE" });
+      await apiFetch(`/api/tasks/${t.id}`, { method: "DELETE" });
       refreshTasks();
     };
     row.append(left, del);
@@ -705,7 +780,7 @@ function encodeWavBase64(chunks, inputRate) {
 
 async function transcribeWavChunks(chunks, sampleRate) {
   const audioBase64 = encodeWavBase64(chunks, sampleRate);
-  const res = await fetch("/api/transcribe", {
+  const res = await apiFetch("/api/transcribe", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ audio_base64: audioBase64, mime_type: "audio/wav" }),
@@ -1238,6 +1313,17 @@ async function toggleGeminiLive() {
     return;
   }
 
+  stopSpeaking();
+  if (state.listeningPtt) {
+    stopPttRecording(false);
+  }
+  state.wakeActive = false;
+  state.awakeUntil = 0;
+  els.wakeToggle.checked = false;
+  clearWakeRestartTimer();
+  pauseSpeechRecognition();
+  stopVadWakeWord();
+
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, sampleRate: 16000, echoCancellation: true, noiseSuppression: true },
@@ -1247,8 +1333,7 @@ async function toggleGeminiLive() {
     state.liveAudioCtx = audioCtx;
     state.liveNextTime = audioCtx.currentTime;
 
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const lws = new WebSocket(`${proto}//${location.host}/ws/live`);
+    const lws = new WebSocket(buildWsUrl("/ws/live"));
     state.liveWs = lws;
     els.liveBtn.classList.add("active");
     els.liveLabel.textContent = "Disconnect Live Audio";
@@ -1257,15 +1342,19 @@ async function toggleGeminiLive() {
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 64;
     const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
     source.connect(analyser);
     analyser.connect(processor);
-    processor.connect(audioCtx.destination);
+    processor.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
 
-    drawMeter(analyser);
+    drawMeterFromAnalyser(analyser, () => state.liveWs === lws);
 
     processor.onaudioprocess = (ev) => {
       if (lws.readyState !== WebSocket.OPEN) return;
-      const pcmB64 = floatToPcm16Base64(ev.inputBuffer.getChannelData(0));
+      const pcm = downsampleBuffer(ev.inputBuffer.getChannelData(0), audioCtx.sampleRate, 16000);
+      const pcmB64 = floatToPcm16Base64(pcm);
       lws.send(JSON.stringify({ type: "audio", data: pcmB64 }));
     };
 
@@ -1273,6 +1362,8 @@ async function toggleGeminiLive() {
       const msg = JSON.parse(ev.data);
       if (msg.type === "live_ready") {
         setAgentState("listening", `Gemini Live active (${msg.model})`);
+      } else if (msg.type === "status") {
+        setAgentState(msg.state || "listening", msg.detail || "");
       } else if (msg.type === "audio" && msg.data) {
         setAgentState("speaking", "Gemini Live speaking");
         playPcm24Base64(msg.data);
@@ -1284,6 +1375,23 @@ async function toggleGeminiLive() {
         appendToolEvent(`-> ${msg.name} (live)`, msg.args || {});
       } else if (msg.type === "tool_result") {
         appendToolEvent(`<- ${msg.name} (live)`, msg.result || {});
+        if (["remember_fact", "forget_memory", "manage_tasks"].includes(msg.name)) {
+          refreshMemories();
+          refreshTasks();
+        }
+      } else if (msg.type === "screen_capture" && msg.data_base64) {
+        els.screenPreview.src = `data:${msg.mime_type || "image/jpeg"};base64,${msg.data_base64}`;
+        els.visionPanel.classList.remove("hidden");
+      } else if (msg.type === "client_action" && msg.action) {
+        appendActionButtons([msg.action]);
+        launchClientAction(msg.action, true);
+      } else if (msg.type === "confirmation_request") {
+        state.pendingRequestId = msg.request_id;
+        state.pendingConfirmSource = "live";
+        els.approvalTitle.textContent = `Approve ${msg.tool}?`;
+        els.approvalArgs.textContent = JSON.stringify(msg.args || {}, null, 2);
+        els.approvalBanner.classList.remove("hidden");
+        setAgentState("awaiting_approval", `Waiting approval for ${msg.tool}`);
       } else if (msg.type === "turn_complete") {
         setAgentState("listening", "Gemini Live listening");
       } else if (msg.type === "error") {
@@ -1293,12 +1401,18 @@ async function toggleGeminiLive() {
 
     lws.onclose = () => {
       processor.disconnect();
+      silentGain.disconnect();
       source.disconnect();
       stream.getTracks().forEach((t) => t.stop());
       audioCtx.close();
       state.liveWs = null;
       state.liveStream = null;
       state.liveAudioCtx = null;
+      if (state.pendingConfirmSource === "live") {
+        state.pendingRequestId = null;
+        state.pendingConfirmSource = null;
+        els.approvalBanner.classList.add("hidden");
+      }
       els.liveBtn.classList.remove("active");
       els.liveLabel.textContent = "Connect Gemini Live Audio";
       setAgentState("idle", "Standing by");
@@ -1306,29 +1420,6 @@ async function toggleGeminiLive() {
   } catch (err) {
     appendChatMessage("system", `Microphone error: ${err.message}`);
   }
-}
-
-function drawMeter(analyser) {
-  const canvas = els.audioMeter;
-  const ctx = canvas.getContext("2d");
-  const data = new Uint8Array(analyser.frequencyBinCount);
-
-  function frame() {
-    if (!state.liveWs) {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      return;
-    }
-    analyser.getByteFrequencyData(data);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const barW = canvas.width / data.length;
-    for (let i = 0; i < data.length; i++) {
-      const h = (data[i] / 255) * canvas.height;
-      ctx.fillStyle = "#38bdf8";
-      ctx.fillRect(i * barW, canvas.height - h, barW - 2, h);
-    }
-    requestAnimationFrame(frame);
-  }
-  requestAnimationFrame(frame);
 }
 
 // --- Event Listeners ---
@@ -1344,9 +1435,12 @@ els.pttBtn.addEventListener("click", () => {
     stopPttRecording(true);
     return;
   }
+  if (state.isProcessing) {
+    els.voiceHint.textContent = "Still processing previous request...";
+    return;
+  }
 
   stopSpeaking();
-  state.isProcessing = false;
   state.wakeActive = false;
   state.awakeUntil = 0;
   els.wakeToggle.checked = false;
@@ -1393,7 +1487,7 @@ els.clearToolsBtn.addEventListener("click", () => {
 });
 
 els.clearChatBtn.addEventListener("click", async () => {
-  await fetch("/api/history/clear", { method: "POST" });
+  await apiFetch("/api/history/clear", { method: "POST" });
   refreshHistory();
 });
 
@@ -1423,13 +1517,18 @@ els.imageInput.addEventListener("change", () => {
 
 els.removeAttachmentBtn.addEventListener("click", clearAttachment);
 
-els.memSearch.addEventListener("input", () => refreshMemories());
+els.memSearch.addEventListener("input", () => {
+  clearTimeout(state.memSearchTimer);
+  state.memSearchTimer = setTimeout(() => {
+    refreshMemories().catch(() => {});
+  }, 250);
+});
 
 els.memAddForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const content = els.memAddInput.value.trim();
   if (!content) return;
-  await fetch("/api/memories", {
+  await apiFetch("/api/memories", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content, category: "fact", importance: 3 }),
@@ -1442,7 +1541,7 @@ els.taskAddForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const title = els.taskAddInput.value.trim();
   if (!title) return;
-  await fetch("/api/tasks", {
+  await apiFetch("/api/tasks", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import sys
 
 import uvicorn
@@ -41,6 +42,10 @@ async def _run_cli_chat() -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
     parser = argparse.ArgumentParser(prog="jarvis", description="JARVIS Personal AI Agent")
     sub = parser.add_subparsers(dest="command")
 

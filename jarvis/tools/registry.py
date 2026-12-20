@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
@@ -19,6 +20,7 @@ class ToolSpec:
     handler: ToolHandler
     category: str = "general"
     risk_level: str = "safe"  # "safe" | "mutating" | "privileged"
+    risk_level_fn: Callable[[dict[str, Any]], str] | None = None
 
 
 class ToolRegistry:
@@ -37,20 +39,31 @@ class ToolRegistry:
     def list_specs(self) -> list[ToolSpec]:
         return list(self._tools.values())
 
-    def requires_confirmation(self, name: str) -> bool:
+    def effective_risk_level(self, name: str, args: dict[str, Any] | None = None) -> str:
+        spec = self._tools.get(name)
+        if spec is None:
+            return "privileged"
+        if spec.risk_level_fn is not None:
+            try:
+                return spec.risk_level_fn(args or {})
+            except Exception:
+                return "privileged"
+        return spec.risk_level
+
+    def requires_confirmation(self, name: str, args: dict[str, Any] | None = None) -> bool:
         spec = self._tools.get(name)
         if spec is None:
             return False
         if self.settings.jarvis_safety_mode == "auto":
             return False
-        return spec.risk_level in {"mutating", "privileged"}
+        return self.effective_risk_level(name, args) in {"mutating", "privileged"}
 
-    def is_blocked(self, name: str) -> bool:
+    def is_blocked(self, name: str, args: dict[str, Any] | None = None) -> bool:
         spec = self._tools.get(name)
         if spec is None:
             return True
         if self.settings.jarvis_safety_mode == "safe_only":
-            return spec.risk_level in {"mutating", "privileged"}
+            return self.effective_risk_level(name, args) in {"mutating", "privileged"}
         return False
 
     def to_gemini_declarations(self) -> list[dict[str, Any]]:
@@ -70,15 +83,18 @@ class ToolRegistry:
         spec = self._tools.get(name)
         if spec is None:
             return {"ok": False, "error": f"Unknown tool: {name}"}
-        if self.is_blocked(name):
+        if self.is_blocked(name, args):
             return {
                 "ok": False,
                 "error": f"Tool '{name}' is blocked by safety mode '{self.settings.jarvis_safety_mode}'.",
             }
         try:
-            result = spec.handler(**(args or {}))
-            if inspect.isawaitable(result):
-                result = await result
+            if inspect.iscoroutinefunction(spec.handler):
+                result = await spec.handler(**(args or {}))
+            else:
+                result = await asyncio.to_thread(spec.handler, **(args or {}))
+                if inspect.isawaitable(result):
+                    result = await result
             return result if isinstance(result, dict) else {"ok": True, "result": result}
         except TypeError as exc:
             return {"ok": False, "error": f"Invalid arguments for '{name}': {exc}"}
