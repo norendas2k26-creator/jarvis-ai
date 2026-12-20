@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#38bdf8" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="icon" href="/static/icon-192.png" type="image/png" />
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/static/icon-192.png" />
+  <title>J.A.R.V.I.S. — Personal AI Agent</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="hud-shell">
+    <!-- Top Telemetry Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="pulse-dot" id="conn-dot"></span>
+        <div>
+          <h1>J.A.R.V.I.S.</h1>
+          <p class="subtitle" id="status-detail">Initializing systems...</p>
+        </div>
+      </div>
+
+      <div class="telemetry-strip">
+        <div class="metric-pill"><span>CPU</span><strong id="stat-cpu">--%</strong></div>
+        <div class="metric-pill"><span>RAM</span><strong id="stat-ram">--</strong></div>
+        <div class="metric-pill"><span>DISK</span><strong id="stat-disk">--%</strong></div>
+        <div class="metric-pill"><span>MODE</span><strong id="stat-safety">ask</strong></div>
+        <button class="btn-chip hidden" id="install-app-btn" type="button">Install App</button>
+        <div class="metric-pill warn hidden" id="key-warning">GEMINI_API_KEY missing</div>
+      </div>
+    </header>
+
+    <!-- Main 3-Column HUD -->
+    <main class="hud-grid">
+      <!-- Left: Voice Core & Tool Telemetry -->
+      <section class="panel left-panel">
+        <div class="panel-header">
+          <h2>VOICE &amp; CORE</h2>
+          <span class="badge" id="agent-state-badge">IDLE</span>
+        </div>
+
+        <div class="reactor-wrap">
+          <div class="reactor" id="reactor" data-state="idle">
+            <div class="ring ring-outer"></div>
+            <div class="ring ring-mid"></div>
+            <div class="ring ring-inner"></div>
+            <div class="core-glow"></div>
+            <span class="core-label" id="core-label">STANDBY</span>
+          </div>
+          <canvas id="audio-meter" width="240" height="36"></canvas>
+        </div>
+
+        <div class="voice-controls">
+          <button class="btn btn-primary" id="ptt-btn">
+            <span id="ptt-label">Push to Talk</span>
+          </button>
+
+          <div class="toggle-row">
+            <label class="switch-label">
+              <input type="checkbox" id="wake-toggle" />
+              <span>Wake Word ("<span id="wake-word-text">jarvis</span>")</span>
+            </label>
+            <label class="switch-label">
+              <input type="checkbox" id="tts-toggle" checked />
+              <span>Speak Replies</span>
+            </label>
+          </div>
+
+          <button class="btn btn-outline" id="live-btn">
+            <span id="live-label">Connect Gemini Live Audio</span>
+          </button>
+          <p class="hint" id="voice-hint">Voice uses browser mic + Gemini tools, or switch to Live Audio.</p>
+        </div>
+
+        <div class="subpanel">
+          <div class="panel-header">
+            <h3>ACTIVITY &amp; TOOLS</h3>
+            <button class="btn-link" id="clear-tools-btn">Clear</button>
+          </div>
+          <div class="tool-feed" id="tool-feed">
+            <div class="empty-state">No tool executions yet.</div>
+          </div>
+        </div>
+
+        <div class="subpanel hidden" id="vision-panel">
+          <div class="panel-header">
+            <h3>SCREEN VISION</h3>
+          </div>
+          <img id="screen-preview" alt="Captured screen preview" />
+        </div>
+      </section>
+
+      <!-- Center: Conversation & Approval Console -->
+      <section class="panel center-panel">
+        <div class="panel-header">
+          <h2>COMMAND CONSOLE</h2>
+          <div class="header-actions">
+            <button class="btn-chip" data-prompt="Run a full system check on my PC.">System Check</button>
+            <button class="btn-chip" data-prompt="Capture my screen and tell me what you see.">Inspect Screen</button>
+            <button class="btn-chip" data-prompt="List my pending tasks and top priorities.">Briefing</button>
+            <button class="btn-link" id="clear-chat-btn">Clear Chat</button>
+          </div>
+        </div>
+
+        <div class="chat-stream" id="chat-stream"></div>
+
+        <!-- Safety Confirmation Banner -->
+        <div class="approval-banner hidden" id="approval-banner">
+          <div class="approval-info">
+            <strong id="approval-title">Permission Required</strong>
+            <pre id="approval-args"></pre>
+          </div>
+          <div class="approval-actions">
+            <button class="btn btn-approve" id="approve-btn">Approve</button>
+            <button class="btn btn-deny" id="deny-btn">Deny</button>
+          </div>
+        </div>
+
+        <form class="composer" id="chat-form">
+          <label class="icon-btn" title="Attach image">
+            <input type="file" id="image-input" accept="image/*" hidden />
+            <span>+Img</span>
+          </label>
+          <input
+            type="text"
+            id="chat-input"
+            placeholder="Ask JARVIS anything, or say 'Hey Jarvis'..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-primary">Send</button>
+        </form>
+        <div class="attachment-bar hidden" id="attachment-bar">
+          <span id="attachment-name"></span>
+          <button type="button" class="btn-link" id="remove-attachment-btn">Remove</button>
+        </div>
+      </section>
+
+      <!-- Right: Persistent Memory & Tasks -->
+      <section class="panel right-panel">
+        <div class="subpanel grow">
+          <div class="panel-header">
+            <h2>LONG-TERM MEMORY</h2>
+            <span class="count-pill" id="mem-count">0</span>
+          </div>
+          <div class="inline-form">
+            <input type="text" id="mem-search" placeholder="Search memories..." />
+          </div>
+          <form class="inline-form" id="mem-add-form">
+            <input type="text" id="mem-add-input" placeholder="Save a fact or preference..." />
+            <button type="submit" class="btn btn-small">Save</button>
+          </form>
+          <div class="list-scroll" id="memory-list"></div>
+        </div>
+
+        <div class="subpanel grow">
+          <div class="panel-header">
+            <h2>TASKS &amp; REMINDERS</h2>
+            <span class="count-pill" id="task-count">0</span>
+          </div>
+          <form class="inline-form" id="task-add-form">
+            <input type="text" id="task-add-input" placeholder="Add a task..." />
+            <button type="submit" class="btn btn-small">Add</button>
+          </form>
+          <div class="list-scroll" id="task-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
